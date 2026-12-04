@@ -1,0 +1,12 @@
+
+.venv/
+__pycache__/
+.pytest_cache/
+scigent.db
+pdfs/
+
+.venv/
+__pycache__/
+.pytest_cache/
+scigent.db
+pdfs/
