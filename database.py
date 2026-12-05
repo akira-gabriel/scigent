@@ -1,3 +1,4 @@
+import re
 import sqlite3
 
 SCHEMA = """
@@ -61,6 +62,11 @@ def connect(path="scigent.db"):
     connection.executescript(SCHEMA)
     return connection
 
+def normalize_title(title):
+    lowercase_title = title.lower()
+    without_ponctuation = re.sub(r"[^\w\s]", " ", lowercase_title)
+    words = without_ponctuation.split()
+    return " ".join(words)
 
 if __name__ == "__main__":
     connect().close()

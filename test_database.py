@@ -1,4 +1,4 @@
-from database import connect
+from database import connect, normalize_title
 
 
 def test_creates_all_tables():
@@ -12,3 +12,7 @@ def test_creates_all_tables():
         "analyses",
         "evidence",
     }
+
+def test_normalize_title():
+    assert normalize_title("  Solar   Cells: A Review. ") == "solar cells a review"
+    assert normalize_title("Células Fotovoltaicas!") == "células fotovoltaicas"
