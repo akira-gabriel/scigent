@@ -68,6 +68,19 @@ def normalize_title(title):
     words = without_ponctuation.split()
     return " ".join(words)
 
+def find_article(connection, article):
+    s2_id = article.get("s2_id")
+    doi = article.get("doi")
+    title = article.get("title")
+    year = article.get("year")
+
+    row = connection.execute(
+        "SELECT id FROM questions WHERE text = ?", (text,)
+    ).fetchone()
+
+    if row:
+        return row[0]
+
 if __name__ == "__main__":
     connect().close()
     print("scigent.db ready")
