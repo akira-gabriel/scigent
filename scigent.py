@@ -6,6 +6,7 @@ from pathlib import Path
 from ai import DEFAULT_MODEL, analyze_article, generate_search_terms, get_client
 from database import (
     ANALYSIS_FIELDS,
+    clear_question_articles,
     connect,
     find_analysis,
     get_article,
@@ -16,7 +17,7 @@ from database import (
     upsert_article,
     upsert_question,
 )
-from pdf import download_pdf, extract_pdf_pages
+from pdf import download_any_pdf, extract_pdf_pages
 from search import search_articles
 
 
@@ -32,12 +33,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=5,
-        help="número máximo de artigos buscados (padrão: 5)",
+        help="número máximo de artigos analisados (padrão: 5)",
     )
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL,
         help=f"modelo Gemini para busca/análise (padrão: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="chave da API Gemini (sobrescreve .env e GEMINI_API_KEY)",
     )
     parser.add_argument(
         "--db",
@@ -69,10 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def format_report(question: str, search_terms: str, results: list[dict]) -> str:
+    pdf_count = sum(1 for r in results if r["article"].get("pdf_path"))
     lines = [
         f"Pergunta: {question}",
         f"Termos:   {search_terms}",
-        f"Artigos:  {len(results)}",
+        f"Artigos:  {len(results)} ({pdf_count} com PDF completo)",
         "=" * 72,
     ]
 
@@ -100,11 +107,16 @@ def format_report(question: str, search_terms: str, results: list[dict]) -> str:
         if not analysis:
             continue
 
+        populated_fields = [f for f in ANALYSIS_FIELDS if analysis.get(f)]
+        if not populated_fields:
+            lines.append(
+                f"    Análise ({analysis['ai_model']}): Sem dados relevantes para a pergunta neste texto."
+            )
+            continue
+
         lines.append(f"    Análise ({analysis['ai_model']}):")
-        for field in ANALYSIS_FIELDS:
-            value = analysis.get(field)
-            if value:
-                lines.append(f"      - {field.capitalize()}: {value}")
+        for field in populated_fields:
+            lines.append(f"      - {field.capitalize()}: {analysis[field]}")
 
         evidence = analysis.get("evidence") or []
         if evidence:
@@ -123,6 +135,7 @@ def run_pipeline(
     terms: str | None = None,
     limit: int = 5,
     model: str = DEFAULT_MODEL,
+    api_key: str | None = None,
     db_path: str = "scigent.db",
     pdf_dir: str = "pdfs",
     no_ai: bool = False,
@@ -140,7 +153,7 @@ def run_pipeline(
         client = ai_client
         if not no_ai and client is None:
             if not terms:
-                client = get_client()
+                client = get_client(api_key=api_key)
 
         if terms:
             search_terms = terms.strip()
@@ -154,42 +167,87 @@ def run_pipeline(
 
         question_id = upsert_question(connection, question, search_terms)
 
-        log(f"Buscando até {limit} artigos para: {search_terms!r}...")
-        papers = search_articles(
-            search_terms, limit=limit, session=http_session
+        # Fetch a larger candidate pool so we can fill `limit` slots with downloadable PDFs
+        pool_size = min(max(limit * 4, 15), 50)
+        log(f"Buscando artigos para: {search_terms!r} (meta: {limit} PDFs)...")
+        candidates = search_articles(
+            search_terms, limit=pool_size, session=http_session
         )
 
-        for position, paper in enumerate(papers, start=1):
+        selected_with_pdf: list[dict] = []
+        fallback_with_abstract: list[dict] = []
+        seen_article_ids: set[int] = set()
+
+        for paper in candidates:
+            if len(selected_with_pdf) >= limit:
+                break
+
             article_id = upsert_article(connection, paper)
-            link_question_article(connection, question_id, article_id, position)
+            if article_id in seen_article_ids:
+                continue
+            seen_article_ids.add(article_id)
+
             stored = get_article(connection, article_id)
             if not stored:
                 continue
 
             pdf_path = stored.get("pdf_path")
-            if (not pdf_path or not Path(pdf_path).exists()) and stored.get("pdf_url"):
-                stem = stored.get("s2_id") or f"article_{article_id}"
-                log(f"[{position}/{len(papers)}] Baixando PDF: {stored['title'][:60]}...")
-                downloaded = download_pdf(
-                    stored["pdf_url"],
-                    dest_dir=pdf_dir,
-                    filename_stem=stem,
-                    session=http_session,
-                )
-                if downloaded:
-                    update_article_pdf_path(connection, article_id, downloaded)
-                    stored["pdf_path"] = downloaded
+            has_local_pdf = bool(pdf_path and Path(pdf_path).exists())
+
+            if not has_local_pdf:
+                candidate_urls: list[str] = list(paper.get("pdf_urls") or [])
+                if stored.get("pdf_url") and stored["pdf_url"] not in candidate_urls:
+                    candidate_urls.append(stored["pdf_url"])
+
+                if candidate_urls:
+                    stem = stored.get("s2_id") or stored.get("arxiv_id") or f"article_{article_id}"
+                    log(
+                        f"[PDF {len(selected_with_pdf) + 1}/{limit}] "
+                        f"Tentando baixar: {stored['title'][:58]}..."
+                    )
+                    downloaded, winning_url = download_any_pdf(
+                        candidate_urls,
+                        dest_dir=pdf_dir,
+                        filename_stem=stem,
+                        session=http_session,
+                    )
+                    if downloaded:
+                        update_article_pdf_path(
+                            connection, article_id, downloaded, pdf_url=winning_url
+                        )
+                        stored["pdf_path"] = downloaded
+                        if winning_url:
+                            stored["pdf_url"] = winning_url
+                        has_local_pdf = True
+
+            if has_local_pdf:
+                selected_with_pdf.append(stored)
+            elif (stored.get("abstract") or "").strip():
+                fallback_with_abstract.append(stored)
+
+        chosen = list(selected_with_pdf)
+        if len(chosen) < limit:
+            needed = limit - len(chosen)
+            chosen.extend(fallback_with_abstract[:needed])
+
+        clear_question_articles(connection, question_id)
+        for position, stored in enumerate(chosen, start=1):
+            article_id = stored["id"]
+            link_question_article(connection, question_id, article_id, position)
 
             if no_ai:
                 continue
 
             existing = None if reanalyze else find_analysis(connection, article_id, model)
             if existing is not None:
-                log(f"[{position}/{len(papers)}] Reutilizando análise existente: {stored['title'][:60]}")
+                log(
+                    f"[{position}/{len(chosen)}] Reutilizando análise existente: "
+                    f"{stored['title'][:58]}"
+                )
                 continue
 
             if client is None:
-                client = get_client()
+                client = get_client(api_key=api_key)
 
             pages = None
             if stored.get("pdf_path") and Path(stored["pdf_path"]).exists():
@@ -198,7 +256,10 @@ def run_pipeline(
                 except Exception:
                     pages = None
 
-            log(f"[{position}/{len(papers)}] Analisando com {model}: {stored['title'][:60]}...")
+            log(
+                f"[{position}/{len(chosen)}] Analisando com {model}: "
+                f"{stored['title'][:58]}..."
+            )
             analysis_data = analyze_article(
                 question,
                 stored,
@@ -233,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
             terms=args.terms,
             limit=args.limit,
             model=args.model,
+            api_key=args.api_key,
             db_path=args.db,
             pdf_dir=args.pdf_dir,
             no_ai=args.no_ai,

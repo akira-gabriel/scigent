@@ -221,12 +221,21 @@ def upsert_article(connection: sqlite3.Connection, article: dict) -> int:
 
 
 def update_article_pdf_path(
-    connection: sqlite3.Connection, article_id: int, pdf_path: str
+    connection: sqlite3.Connection,
+    article_id: int,
+    pdf_path: str,
+    pdf_url: str | None = None,
 ) -> None:
-    connection.execute(
-        "UPDATE articles SET pdf_path = ? WHERE id = ?",
-        (pdf_path, article_id),
-    )
+    if pdf_url:
+        connection.execute(
+            "UPDATE articles SET pdf_path = ?, pdf_url = ? WHERE id = ?",
+            (pdf_path, pdf_url, article_id),
+        )
+    else:
+        connection.execute(
+            "UPDATE articles SET pdf_path = ? WHERE id = ?",
+            (pdf_path, article_id),
+        )
     connection.commit()
 
 
@@ -270,6 +279,14 @@ def upsert_question(
     )
     connection.commit()
     return int(cursor.lastrowid)
+
+
+def clear_question_articles(connection: sqlite3.Connection, question_id: int) -> None:
+    connection.execute(
+        "DELETE FROM question_articles WHERE question_id = ?",
+        (question_id,),
+    )
+    connection.commit()
 
 
 def link_question_article(

@@ -1,12 +1,18 @@
 import hashlib
+import logging
 import re
+import time
 from pathlib import Path
 import requests
 from pypdf import PdfReader
 
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+
 PDF_MAGIC = b"%PDF-"
+MAX_PDF_BYTES = 35 * 1024 * 1024  # 35 MB cap per paper
 USER_AGENT = (
-    "Mozilla/5.0 (compatible; scigent/0.1.0; +https://github.com/gakira/scigent)"
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 
@@ -21,9 +27,10 @@ def download_pdf(
     dest_dir: str | Path = "pdfs",
     filename_stem: str | None = None,
     session: requests.Session | None = None,
-    timeout: int = 30,
+    timeout: int | tuple[float, float] = (5.0, 8.0),
+    max_download_seconds: float = 15.0,
 ) -> str | None:
-    """Download a PDF if valid (%PDF- header) and return its path, or None on failure."""
+    """Download a PDF with strict socket + wall-clock deadlines; return path or None."""
     if not pdf_url:
         return None
 
@@ -36,7 +43,7 @@ def download_pdf(
 
     if dest_path.exists() and dest_path.stat().st_size > 5:
         with dest_path.open("rb") as existing:
-            if existing.read(5) == PDF_MAGIC:
+            if PDF_MAGIC in existing.read(1024):
                 return str(dest_path)
 
     http = session or requests.Session()
@@ -45,24 +52,72 @@ def download_pdf(
         "Accept": "application/pdf,*/*;q=0.8",
     }
 
+    tmp_path = dest_path.with_suffix(".pdf.part")
+    started = time.monotonic()
     try:
-        with http.get(pdf_url, headers=headers, stream=True, timeout=timeout) as resp:
+        with http.get(
+            pdf_url, headers=headers, stream=True, timeout=timeout, allow_redirects=True
+        ) as resp:
             resp.raise_for_status()
-            chunks = resp.iter_content(chunk_size=16384)
-            first_chunk = next(chunks, b"")
-            if not first_chunk.startswith(PDF_MAGIC):
+            resp_headers = getattr(resp, "headers", None) or {}
+            content_len = resp_headers.get("Content-Length")
+            if content_len and content_len.isdigit() and int(content_len) > MAX_PDF_BYTES:
                 return None
 
-            tmp_path = dest_path.with_suffix(".pdf.part")
+            chunks = resp.iter_content(chunk_size=32768)
+            first_chunk = next(chunks, b"")
+            if PDF_MAGIC not in first_chunk[:1024]:
+                return None
+
+            written = len(first_chunk)
             with tmp_path.open("wb") as out:
                 out.write(first_chunk)
                 for chunk in chunks:
+                    if time.monotonic() - started > max_download_seconds:
+                        return None
                     if chunk:
+                        written += len(chunk)
+                        if written > MAX_PDF_BYTES:
+                            return None
                         out.write(chunk)
+
             tmp_path.replace(dest_path)
             return str(dest_path)
     except (requests.RequestException, OSError):
         return None
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def download_any_pdf(
+    pdf_urls: list[str],
+    dest_dir: str | Path = "pdfs",
+    filename_stem: str | None = None,
+    session: requests.Session | None = None,
+    timeout: int | tuple[float, float] = (5.0, 8.0),
+    max_download_seconds: float = 15.0,
+) -> tuple[str | None, str | None]:
+    """Try candidate PDF URLs in order until one succeeds; return (pdf_path, used_url)."""
+    seen: set[str] = set()
+    for url in pdf_urls[:3]:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        saved = download_pdf(
+            url,
+            dest_dir=dest_dir,
+            filename_stem=filename_stem,
+            session=session,
+            timeout=timeout,
+            max_download_seconds=max_download_seconds,
+        )
+        if saved:
+            return saved, url
+    return None, None
 
 
 def extract_pdf_pages(

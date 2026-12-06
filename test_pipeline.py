@@ -4,9 +4,15 @@ import pytest
 import requests
 
 from ai import analyze_article, generate_search_terms, get_client
-from pdf import download_pdf, extract_pdf_pages, format_pages_for_prompt
+from pdf import download_any_pdf, download_pdf, extract_pdf_pages, format_pages_for_prompt
 from scigent import main, run_pipeline
-from search import _parse_s2_paper, _reconstruct_openalex_abstract, search_articles
+from search import (
+    _parse_openalex_work,
+    _parse_s2_paper,
+    _reconstruct_openalex_abstract,
+    normalize_pdf_url,
+    search_articles,
+)
 
 
 class DummyResponse:
@@ -117,6 +123,57 @@ def test_search_articles_falls_back_to_openalex():
     assert papers[0]["abstract"] == "A study."
 
 
+def test_openalex_prefers_arxiv_over_bot_gated_hosts(tmp_path):
+    assert normalize_pdf_url("http://arxiv.org/abs/2201.02719") == "https://arxiv.org/pdf/2201.02719.pdf"
+    assert normalize_pdf_url("https://www.osti.gov/biblio/1873225") == "https://www.osti.gov/servlets/purl/1873225"
+
+    parsed = _parse_openalex_work(
+        {
+            "display_name": "Theory of nuclear fission",
+            "doi": "https://doi.org/10.1016/j.ppnp.2022.103963",
+            "publication_year": 2022,
+            "best_oa_location": {
+                "pdf_url": "https://www.sciencedirect.com/science/article/am/pii/S0146641022000242"
+            },
+            "locations": [
+                {
+                    "pdf_url": "https://www.sciencedirect.com/science/article/am/pii/S0146641022000242",
+                },
+                {
+                    "pdf_url": "https://arxiv.org/pdf/2201.02719",
+                    "landing_page_url": "http://arxiv.org/abs/2201.02719",
+                },
+            ],
+        }
+    )
+    assert parsed is not None
+    assert parsed["arxiv_id"] == "2201.02719"
+    assert parsed["pdf_url"] == "https://arxiv.org/pdf/2201.02719.pdf"
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    src = tmp_path / "ok.pdf"
+    with src.open("wb") as f:
+        writer.write(f)
+
+    sess = DummySession(
+        [
+            DummyResponse(200, content=b"<html>Blocked</html>"),
+            DummyResponse(200, content=src.read_bytes()),
+        ]
+    )
+    saved, winner = download_any_pdf(
+        ["https://www.sciencedirect.com/blocked.pdf", "https://arxiv.org/pdf/2201.02719.pdf"],
+        dest_dir=tmp_path / "dl",
+        filename_stem="2201.02719",
+        session=sess,
+    )
+    assert saved is not None
+    assert winner == "https://arxiv.org/pdf/2201.02719.pdf"
+
+
 def test_download_and_extract_pdf(tmp_path):
     from pypdf import PdfWriter
 
@@ -147,7 +204,8 @@ def test_download_and_extract_pdf(tmp_path):
     assert "[Page 2]\nMethods text" in formatted
 
 
-def test_ai_functions_and_missing_key(monkeypatch):
+def test_ai_functions_and_missing_key(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):

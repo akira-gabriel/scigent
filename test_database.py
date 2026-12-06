@@ -114,7 +114,7 @@ def test_question_analysis_and_results_flow():
     analysis_id = save_analysis(
         connection,
         art_id,
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         {
             "methodology": "Revisão sistemática",
             "sample": "42 estudos",
@@ -130,14 +130,14 @@ def test_question_analysis_and_results_flow():
     )
     assert analysis_id > 0
 
-    saved = find_analysis(connection, art_id, "gemini-2.5-flash")
+    saved = find_analysis(connection, art_id, "gemini-3.5-flash-lite")
     assert saved is not None
     assert saved["results"] == "Aumento de 25%"
     assert saved["evidence"] == [
         {"field": "results", "excerpt": "Efficiency increased to 25%.", "page": 3}
     ]
 
-    results = get_question_results(connection, q_id, ai_model="gemini-2.5-flash")
+    results = get_question_results(connection, q_id, ai_model="gemini-3.5-flash-lite")
     assert len(results) == 1
     assert results[0]["position"] == 1
     assert results[0]["article"]["title"] == "Solar Review"

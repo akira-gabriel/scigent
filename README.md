@@ -4,7 +4,7 @@ AI-assisted scientific literature search, open-access PDF extraction, and eviden
 
 ## Features
 
-- **Query Translation & Expansion**: Translates research questions (in Portuguese, English, etc.) into concise English academic search keywords using Google Gemini (`gemini-2.5-flash` by default), or accepts manual keywords via `--terms`.
+- **Query Translation & Expansion**: Translates research questions (in Portuguese, English, etc.) into concise English academic search keywords using Google Gemini (`gemini-3.5-flash-lite` by default), or accepts manual keywords via `--terms`.
 - **Resilient Literature Search**: Queries the **Semantic Scholar Academic Graph API** (with automatic `arXiv` PDF URL resolution) and falls back to **OpenAlex** on rate limits or network failures.
 - **Deduplicated Local SQLite Store**: Persists questions, ranked paper links, metadata (`s2_id`, case-insensitive `doi`, normalized `title + year`), structured analyses, and verbatim citations in `scigent.db`.
 - **PDF Ingestion & Grounded Analysis**: Downloads verified open-access PDFs into `pdfs/`, extracts 1-indexed page text with `pypdf`, and uses Gemini Structured Outputs to extract `methodology`, `sample`, `variables`, `results`, `limitations`, and `conclusion` with verbatim `evidence` quotes and page numbers.
@@ -59,7 +59,7 @@ uv run scigent "Perovskite stability" --json
 | `question` | Research question (positional) |
 | `--terms` | Custom English search keywords (skips AI query translation) |
 | `-n`, `--limit` | Maximum number of articles to retrieve (default: `5`) |
-| `--model` | Gemini model name (default: `gemini-2.5-flash`) |
+| `--model` | Gemini model name (default: `gemini-3.5-flash-lite`, or `GEMINI_MODEL`) |
 | `--db` | Path to SQLite database file (default: `scigent.db`) |
 | `--pdf-dir` | Directory for downloaded PDFs (default: `pdfs`) |
 | `--no-ai` | Skip Gemini calls (search & PDF download only) |

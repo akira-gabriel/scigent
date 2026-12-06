@@ -1,13 +1,58 @@
 import json
 import os
+from pathlib import Path
 from typing import Literal
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import BaseModel, Field
 
 from pdf import format_pages_for_prompt
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite")
+
+
+def _mask_key(key: str) -> str:
+    if len(key) <= 8:
+        return "***"
+    return f"{key[:4]}...{key[-4:]}"
+
+
+def _load_dotenv_key(env_file: str | Path = ".env") -> tuple[str | None, str | None]:
+    env_path = Path(env_file)
+    if not env_path.is_file():
+        return None, None
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip().removeprefix("export").strip()
+        if k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            cleaned = v.strip().strip("\"'").strip()
+            if cleaned:
+                return cleaned, f".env ({k})"
+    return None, None
+
+
+def _resolve_api_key(api_key: str | None = None) -> tuple[str, str]:
+    if api_key and api_key.strip():
+        return api_key.strip().strip("\"'").strip(), "--api-key"
+
+    dotenv_val, dotenv_src = _load_dotenv_key()
+    if dotenv_val:
+        return dotenv_val, dotenv_src or ".env"
+
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(env_name)
+        if val and val.strip():
+            return val.strip().strip("\"'").strip(), f"env:{env_name}"
+
+    raise RuntimeError(
+        "Missing Gemini API key. Set GEMINI_API_KEY in .env (or environment), "
+        "pass --api-key, or pass --terms and --no-ai to run without AI."
+    )
+
 
 AnalysisField = Literal[
     "methodology",
@@ -68,18 +113,69 @@ class ArticleAnalysisResponse(BaseModel):
     )
 
 
-def get_client(api_key: str | None = None) -> genai.Client:
-    resolved_key = (
-        api_key
-        or os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("GOOGLE_API_KEY")
+def get_client(api_key: str | None = None, vertexai: bool | None = None) -> genai.Client:
+    resolved_key, source = _resolve_api_key(api_key)
+    client = genai.Client(vertexai=vertexai, api_key=resolved_key)
+    setattr(client, "_scigent_key", resolved_key)
+    setattr(client, "_scigent_key_source", source)
+    return client
+
+
+def _generate_structured(
+    active_client,
+    model: str,
+    prompt: str,
+    schema,
+):
+    cfg = types.GenerateContentConfig(
+        temperature=0.1,
+        response_mime_type="application/json",
+        response_schema=schema,
     )
-    if not resolved_key:
+    candidate_models = [model]
+    if model == DEFAULT_MODEL:
+        for fallback in FALLBACK_MODELS:
+            if fallback not in candidate_models:
+                candidate_models.append(fallback)
+
+    raw_key = getattr(active_client, "_scigent_key", None)
+    key_source = getattr(active_client, "_scigent_key_source", "custom")
+
+    clients_to_try = [active_client]
+    if raw_key and isinstance(active_client, genai.Client) and not active_client.vertexai:
+        clients_to_try.append(genai.Client(vertexai=True, api_key=raw_key))
+
+    last_exc: errors.APIError | None = None
+    for idx, candidate_client in enumerate(clients_to_try):
+        for candidate_model in candidate_models:
+            try:
+                response = candidate_client.models.generate_content(
+                    model=candidate_model,
+                    contents=prompt,
+                    config=cfg,
+                )
+                if idx > 0 and isinstance(active_client, genai.Client):
+                    # Promote working Vertex AI Express client in-place for reuse
+                    active_client._api_client = candidate_client._api_client
+                return response
+            except errors.APIError as exc:
+                last_exc = exc
+                if exc.code == 404:
+                    continue
+                if exc.code == 401:
+                    break
+                raise RuntimeError(f"Gemini API error ({exc.code}): {exc.message}") from exc
+
+    assert last_exc is not None
+    if last_exc.code == 401 and raw_key:
+        masked = _mask_key(raw_key)
         raise RuntimeError(
-            "Missing Gemini API key. Set GEMINI_API_KEY (or GOOGLE_API_KEY) "
-            "in your environment, or pass --terms and --no-ai to run without AI."
-        )
-    return genai.Client(api_key=resolved_key)
+            f"Gemini API error (401): API key rejected by both AI Studio and Vertex AI "
+            f"[source={key_source}, key={masked}, len={len(raw_key)}]. "
+            f"Create a fresh key at https://aistudio.google.com/apikey (click 'Copy key') "
+            f"and save GEMINI_API_KEY=... in .env or pass --api-key."
+        ) from last_exc
+    raise RuntimeError(f"Gemini API error ({last_exc.code}): {last_exc.message}") from last_exc
 
 
 def generate_search_terms(
@@ -90,21 +186,14 @@ def generate_search_terms(
     """Translate/distill a research question into concise English search terms."""
     active_client = client or get_client()
     prompt = (
-        "Convert the following research question into concise English academic "
-        "search keywords optimized for Semantic Scholar paper search.\n"
-        "Return 4 to 8 core technical terms separated by spaces (no boolean "
-        "operators like AND/OR, no punctuation).\n\n"
+        "Convert the following research question into a focused English academic "
+        "search query for Semantic Scholar / OpenAlex.\n"
+        "Return ONLY 2 to 5 high-precision technical keywords separated by spaces "
+        "(keep the exact core subject phrase, avoid generic filler words like "
+        "'physics', 'study', 'science', or boolean operators).\n\n"
         f"Research question: {question.strip()}"
     )
-    response = active_client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.1,
-            response_mime_type="application/json",
-            response_schema=SearchTermsResponse,
-        ),
-    )
+    response = _generate_structured(active_client, model, prompt, SearchTermsResponse)
     data = json.loads(response.text or "{}")
     terms = (data.get("search_terms") or "").strip()
     if not terms:
@@ -167,15 +256,7 @@ def analyze_article(
         f"{source_body}"
     )
 
-    response = active_client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.1,
-            response_mime_type="application/json",
-            response_schema=ArticleAnalysisResponse,
-        ),
-    )
+    response = _generate_structured(active_client, model, prompt, ArticleAnalysisResponse)
     parsed = ArticleAnalysisResponse.model_validate_json(response.text or "{}")
     if not has_pages:
         for ev in parsed.evidence:
