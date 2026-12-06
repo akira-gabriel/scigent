@@ -4,7 +4,13 @@ import pytest
 import requests
 
 from ai import analyze_article, generate_search_terms, get_client
-from pdf import download_any_pdf, download_pdf, extract_pdf_pages, format_pages_for_prompt
+from pdf import (
+    download_any_pdf,
+    download_pdf,
+    extract_pdf_pages,
+    format_pages_for_prompt,
+    question_folder_name,
+)
 from scigent import main, run_pipeline
 from search import (
     _parse_openalex_work,
@@ -299,6 +305,8 @@ def test_end_to_end_pipeline_and_cli(tmp_path, capsys):
         quiet=True,
     )
     assert report["search_terms"] == "next generation solar cell efficiency"
+    assert report["pdf_dir"] == str(pdf_dir / "Qual a eficiência de células solares de nova geração")
+    assert (pdf_dir / "Qual a eficiência de células solares de nova geração").is_dir()
     assert len(report["results"]) == 1
     assert report["results"][0]["analysis"]["results"] == "28% de eficiência medida"
 
@@ -351,3 +359,57 @@ def test_end_to_end_pipeline_and_cli(tmp_path, capsys):
         assert out["results"][0]["article"]["doi"] == "10.5555/solar1"
     finally:
         scigent_mod.search_articles = orig_search
+
+
+def test_question_subfolder_stores_downloaded_pdfs(tmp_path):
+    from pypdf import PdfWriter
+
+    assert (
+        question_folder_name("Qual o efeito da fissão / fusão?")
+        == "Qual o efeito da fissão fusão"
+    )
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    sample_pdf = tmp_path / "sample.pdf"
+    with sample_pdf.open("wb") as f:
+        writer.write(f)
+    pdf_bytes = sample_pdf.read_bytes()
+
+    session = DummySession(
+        [
+            DummyResponse(
+                200,
+                json_data={
+                    "data": [
+                        {
+                            "paperId": "s2_pdf_1",
+                            "title": "Consciousness Theory Paper",
+                            "year": 2025,
+                            "openAccessPdf": {"url": "https://arxiv.org/pdf/2501.00001.pdf"},
+                        }
+                    ]
+                },
+            ),
+            DummyResponse(200, content=pdf_bytes),
+        ]
+    )
+
+    pdf_root = tmp_path / "pdfs"
+    report = run_pipeline(
+        question="What is conscious theories?",
+        terms="theories of consciousness",
+        limit=1,
+        db_path=str(tmp_path / "sub.db"),
+        pdf_dir=str(pdf_root),
+        no_ai=True,
+        http_session=session,
+        quiet=True,
+    )
+
+    expected_folder = pdf_root / "What is conscious theories"
+    assert expected_folder.is_dir()
+    saved_pdf = report["results"][0]["article"]["pdf_path"]
+    assert saved_pdf is not None
+    assert saved_pdf.startswith(str(expected_folder))
+

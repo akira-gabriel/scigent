@@ -1,5 +1,6 @@
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from database import (
     upsert_article,
     upsert_question,
 )
-from pdf import download_any_pdf, extract_pdf_pages
+from pdf import _safe_stem, download_any_pdf, extract_pdf_pages, question_folder_name
 from search import search_articles
 
 
@@ -74,14 +75,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def format_report(question: str, search_terms: str, results: list[dict]) -> str:
+def format_report(
+    question: str,
+    search_terms: str,
+    results: list[dict],
+    question_pdf_dir: str | None = None,
+) -> str:
     pdf_count = sum(1 for r in results if r["article"].get("pdf_path"))
     lines = [
         f"Pergunta: {question}",
         f"Termos:   {search_terms}",
-        f"Artigos:  {len(results)} ({pdf_count} com PDF completo)",
-        "=" * 72,
     ]
+    if question_pdf_dir:
+        lines.append(f"Pasta:    {question_pdf_dir}")
+    lines.extend(
+        [
+            f"Artigos:  {len(results)} ({pdf_count} com PDF completo)",
+            "=" * 72,
+        ]
+    )
 
     for item in results:
         pos = item["position"]
@@ -166,6 +178,8 @@ def run_pipeline(
             )
 
         question_id = upsert_question(connection, question, search_terms)
+        question_pdf_dir = Path(pdf_dir) / question_folder_name(question)
+        question_pdf_dir.mkdir(parents=True, exist_ok=True)
 
         # Fetch a larger candidate pool so we can fill `limit` slots with downloadable PDFs
         pool_size = min(max(limit * 4, 15), 50)
@@ -191,8 +205,24 @@ def run_pipeline(
             if not stored:
                 continue
 
-            pdf_path = stored.get("pdf_path")
-            has_local_pdf = bool(pdf_path and Path(pdf_path).exists())
+            stem = f"{_safe_stem(stored['title'])[:70]}_{article_id}"
+            target_pdf = question_pdf_dir / f"{stem}.pdf"
+            existing_pdf = Path(stored["pdf_path"]) if stored.get("pdf_path") else None
+
+            has_local_pdf = False
+            if target_pdf.exists() and target_pdf.stat().st_size > 5:
+                if stored.get("pdf_path") != str(target_pdf):
+                    update_article_pdf_path(connection, article_id, str(target_pdf))
+                    stored["pdf_path"] = str(target_pdf)
+                has_local_pdf = True
+            elif existing_pdf and existing_pdf.exists():
+                if existing_pdf.parent.resolve() == question_pdf_dir.resolve():
+                    has_local_pdf = True
+                else:
+                    shutil.copy2(existing_pdf, target_pdf)
+                    update_article_pdf_path(connection, article_id, str(target_pdf))
+                    stored["pdf_path"] = str(target_pdf)
+                    has_local_pdf = True
 
             if not has_local_pdf:
                 candidate_urls: list[str] = list(paper.get("pdf_urls") or [])
@@ -200,14 +230,13 @@ def run_pipeline(
                     candidate_urls.append(stored["pdf_url"])
 
                 if candidate_urls:
-                    stem = stored.get("s2_id") or stored.get("arxiv_id") or f"article_{article_id}"
                     log(
                         f"[PDF {len(selected_with_pdf) + 1}/{limit}] "
                         f"Tentando baixar: {stored['title'][:58]}..."
                     )
                     downloaded, winning_url = download_any_pdf(
                         candidate_urls,
-                        dest_dir=pdf_dir,
+                        dest_dir=question_pdf_dir,
                         filename_stem=stem,
                         session=http_session,
                     )
@@ -278,6 +307,7 @@ def run_pipeline(
             "question_id": question_id,
             "question": question,
             "search_terms": search_terms,
+            "pdf_dir": str(question_pdf_dir),
             "results": results,
         }
     finally:
@@ -313,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
                 report_data["question"],
                 report_data["search_terms"],
                 report_data["results"],
+                report_data.get("pdf_dir"),
             )
         )
     return 0

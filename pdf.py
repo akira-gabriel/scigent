@@ -17,9 +17,16 @@ USER_AGENT = (
 
 
 def _safe_stem(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
-    cleaned = cleaned.strip("._-")
+    cleaned = re.sub(r"[^\w.-]+", "_", value.strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
     return cleaned[:80] or "article"
+
+
+def question_folder_name(question: str) -> str:
+    """Sanitize a research question into a clean directory name inside pdfs/."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", question.strip())
+    cleaned = " ".join(cleaned.split()).strip(" .")
+    return cleaned[:100] or "pergunta"
 
 
 def download_pdf(
